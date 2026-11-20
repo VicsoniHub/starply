@@ -1,0 +1,18 @@
+# Dependências da interface (recriadas pelo npm install)
+node_modules/
+
+# Arquivos gerados pelo Rust (recriados na compilação)
+src-tauri/target/
+src-tauri/gen/
+
+# Resultado do build da interface
+dist/
+
+# Arquivos de log e do sistema
+*.log
+.DS_Store
+Thumbs.db
+
+# Segredos: nunca enviar
+.env
+.env.*
