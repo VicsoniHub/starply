@@ -15,6 +15,8 @@
         "title": "Starply",
         "width": 1280,
         "height": 800,
+        "decorations": false,
+        "devtools": false,
         "minWidth": 760,
         "minHeight": 620
       }
@@ -25,6 +27,7 @@
   },
   "bundle": {
     "active": true,
+    "icon": ["icons/icon.png", "icons/icon.ico"],
     "targets": "all"
   }
 }
