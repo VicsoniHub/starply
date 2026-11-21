@@ -6,7 +6,7 @@ use std::{
     io::{Cursor, Read, Write},
     path::{Component, Path, PathBuf},
 };
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 use zip::ZipArchive;
 
 const MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
@@ -68,40 +68,8 @@ pub struct InstallResult {
     path: String,
     files_installed: usize,
     version_number: String,
-}
-
-fn minecraft_directory(app: &AppHandle) -> Result<PathBuf, String> {
-    #[cfg(windows)]
-    if let Some(app_data) = std::env::var_os("APPDATA") {
-        return Ok(PathBuf::from(app_data).join(".minecraft"));
-    }
-
-    app.path()
-        .home_dir()
-        .map(|home| home.join(".minecraft"))
-        .map_err(|error| format!("Não foi possível localizar a pasta do Minecraft: {error}"))
-}
-
-fn safe_component(value: &str) -> Result<String, String> {
-    let mut component = String::new();
-    for character in value.trim().chars() {
-        if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
-            component.push(character.to_ascii_lowercase());
-        } else if character.is_whitespace() || character == '.' {
-            if !component.ends_with('-') {
-                component.push('-');
-            }
-        }
-        if component.len() >= 64 {
-            break;
-        }
-    }
-
-    let component = component.trim_matches('-').to_string();
-    if component.is_empty() {
-        return Err("O nome da instância não contém caracteres válidos.".to_string());
-    }
-    Ok(component)
+    minecraft_version: String,
+    loader: String,
 }
 
 fn safe_relative_path(value: &str) -> Result<PathBuf, String> {
@@ -125,14 +93,7 @@ fn instance_directory(
     instance_name: &str,
     storage_mode: &str,
 ) -> Result<PathBuf, String> {
-    let minecraft = minecraft_directory(app)?;
-    match storage_mode {
-        "shared" => Ok(minecraft),
-        "separate" => Ok(minecraft
-            .join("starply-instances")
-            .join(safe_component(instance_name)?)),
-        _ => Err("O modo de armazenamento das instâncias é inválido.".to_string()),
-    }
+    crate::paths::instance_dir(app, instance_name, storage_mode)
 }
 
 fn category_directory(project_type: &str, world_name: &str) -> Result<PathBuf, String> {
@@ -216,6 +177,56 @@ async fn download(client: &Client, url: &str, max_size: u64) -> Result<Vec<u8>, 
     Ok(bytes.to_vec())
 }
 
+fn validate_project_version_selection(
+    project_type: &str,
+    version: &ModrinthVersion,
+    minecraft_version: &str,
+    loader: &str,
+) -> Result<(), String> {
+    if project_type == "modpack" {
+        return Ok(());
+    }
+    if !version
+        .game_versions
+        .iter()
+        .any(|version| version == minecraft_version)
+    {
+        return Err(
+            "A versão do projeto não é compatível com a versão do Minecraft selecionada."
+                .to_string(),
+        );
+    }
+    if !loader.is_empty() && !version.loaders.iter().any(|version| version == loader) {
+        return Err(
+            "A versão do projeto não é compatível com o modloader selecionado.".to_string(),
+        );
+    }
+    if project_type == "mod" && !version.loaders.is_empty() && loader.is_empty() {
+        return Err("Selecione o modloader compatível antes de instalar este projeto.".to_string());
+    }
+    Ok(())
+}
+
+fn modpack_runtime_dependencies(
+    dependencies: &HashMap<String, String>,
+) -> Result<(String, String), String> {
+    let minecraft_version = dependencies
+        .get("minecraft")
+        .filter(|version| !version.is_empty())
+        .cloned()
+        .ok_or_else(|| "O manifesto do modpack não define uma versão do Minecraft.".to_string())?;
+    let loader = [
+        ("fabric-loader", "fabric"),
+        ("forge", "forge"),
+        ("neoforge", "neoforge"),
+        ("quilt-loader", "quilt"),
+    ]
+    .iter()
+    .find_map(|(dependency, loader)| dependencies.get(*dependency).map(|_| (*loader).to_string()))
+    .unwrap_or_default();
+    Ok((minecraft_version, loader))
+}
+
 async fn fetch_version(client: &Client, version_id: &str) -> Result<ModrinthVersion, String> {
     if version_id.is_empty()
         || !version_id
@@ -224,7 +235,6 @@ async fn fetch_version(client: &Client, version_id: &str) -> Result<ModrinthVers
     {
         return Err("A versão selecionada do Modrinth é inválida.".to_string());
     }
-
     client
         .get(format!("https://api.modrinth.com/v2/version/{version_id}"))
         .send()
@@ -302,10 +312,8 @@ fn extract_overrides(
 async fn install_modpack(
     client: &Client,
     version: &ModrinthVersion,
-    selected_game_version: &str,
-    selected_loader: &str,
     root: &Path,
-) -> Result<usize, String> {
+) -> Result<(usize, String, String), String> {
     let file = version
         .files
         .iter()
@@ -336,35 +344,7 @@ async fn install_modpack(
     if manifest.format_version != 1 || manifest.game != "minecraft" {
         return Err("O formato deste modpack do Modrinth não é compatível.".to_string());
     }
-    if manifest.dependencies.get("minecraft").map(String::as_str) != Some(selected_game_version) {
-        return Err(
-            "A versão do Minecraft selecionada não corresponde à versão exigida pelo modpack."
-                .to_string(),
-        );
-    }
-    let required_loader = ["fabric-loader", "forge", "neoforge", "quilt-loader"]
-        .iter()
-        .find_map(|key| {
-            manifest
-                .dependencies
-                .get(*key)
-                .map(|version| (*key, version))
-        });
-    if let Some((loader_id, _)) = required_loader {
-        let selected_id = match selected_loader {
-            "fabric" => "fabric-loader",
-            "forge" => "forge",
-            "neoforge" => "neoforge",
-            "quilt" => "quilt-loader",
-            _ => "",
-        };
-        if selected_id != loader_id {
-            return Err(
-                "O modloader selecionado não corresponde ao modloader exigido pelo modpack."
-                    .to_string(),
-            );
-        }
-    }
+    let (minecraft_version, loader) = modpack_runtime_dependencies(&manifest.dependencies)?;
 
     let mut installed = extract_overrides(&mut archive, root)?;
     if manifest.files.len() > MAX_PACK_FILES {
@@ -405,7 +385,7 @@ async fn install_modpack(
     if manifest.version_id.is_empty() {
         return Err("O modpack não contém um identificador de versão válido.".to_string());
     }
-    Ok(installed)
+    Ok((installed, minecraft_version, loader))
 }
 
 #[tauri::command]
@@ -432,33 +412,14 @@ pub async fn install_modrinth_project(
         .build()
         .map_err(|error| format!("Não foi possível preparar o download: {error}"))?;
     let version = fetch_version(&client, &version_id).await?;
-    if !version
-        .game_versions
-        .iter()
-        .any(|version| version == &minecraft_version)
-    {
-        return Err(
-            "A versão do projeto não é compatível com a versão do Minecraft selecionada."
-                .to_string(),
-        );
-    }
-    if !loader.is_empty() && !version.loaders.iter().any(|version| version == &loader) {
-        return Err(
-            "A versão do projeto não é compatível com o modloader selecionado.".to_string(),
-        );
-    }
-    if matches!(project_type.as_str(), "mod" | "modpack")
-        && !version.loaders.is_empty()
-        && loader.is_empty()
-    {
-        return Err("Selecione o modloader compatível antes de instalar este projeto.".to_string());
-    }
+    validate_project_version_selection(&project_type, &version, &minecraft_version, &loader)?;
 
     let root = instance_directory(&app, &instance_name, &storage_mode)?;
     fs::create_dir_all(&root)
         .map_err(|error| format!("Não foi possível criar {}: {error}", root.display()))?;
-    let files_installed = if project_type == "modpack" {
-        install_modpack(&client, &version, &minecraft_version, &loader, &root).await?
+    let (files_installed, runtime_minecraft_version, runtime_loader) = if project_type == "modpack"
+    {
+        install_modpack(&client, &version, &root).await?
     } else {
         let directory = category_directory(&project_type, &world_name)?;
         let file = version
@@ -477,25 +438,32 @@ pub async fn install_modrinth_project(
             );
         }
         write_new_file(&root.join(directory).join(&file.filename), &bytes)?;
-        1
+        (1, minecraft_version, loader)
     };
 
     Ok(InstallResult {
         path: root.display().to_string(),
         files_installed,
         version_number: version.version_number,
+        minecraft_version: runtime_minecraft_version,
+        loader: runtime_loader,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{category_directory, safe_component, safe_relative_path};
+    use super::{
+        category_directory, modpack_runtime_dependencies, safe_relative_path,
+        validate_project_version_selection, ModrinthVersion,
+    };
+    use crate::paths::instance_component;
+    use std::collections::HashMap;
     use std::path::Path;
 
     #[test]
     fn instance_names_become_safe_folder_components() {
-        assert_eq!(safe_component("My Modpack").unwrap(), "my-modpack");
-        assert!(safe_component("../").is_err());
+        assert_eq!(instance_component("My Modpack").unwrap(), "my-modpack");
+        assert!(instance_component("../").is_err());
     }
 
     #[test]
@@ -521,5 +489,32 @@ mod tests {
         );
         assert!(category_directory("datapack", "../outside").is_err());
         assert!(category_directory("unknown", "").is_err());
+    }
+
+    #[test]
+    fn modpack_compatibility_uses_its_manifest_instead_of_stale_version_metadata() {
+        let version = ModrinthVersion {
+            version_number: "1.0".to_string(),
+            game_versions: vec!["1.20.1".to_string()],
+            loaders: vec!["fabric".to_string()],
+            files: Vec::new(),
+        };
+        assert!(
+            validate_project_version_selection("modpack", &version, "1.20.4", "fabric").is_ok()
+        );
+        assert!(validate_project_version_selection("mod", &version, "1.20.4", "fabric").is_err());
+    }
+
+    #[test]
+    fn modpack_manifest_dependencies_override_stale_project_version_metadata() {
+        let dependencies = HashMap::from([
+            ("minecraft".to_string(), "1.20.1".to_string()),
+            ("fabric-loader".to_string(), "0.15.0".to_string()),
+        ]);
+        assert_eq!(
+            modpack_runtime_dependencies(&dependencies).unwrap(),
+            ("1.20.1".to_string(), "fabric".to_string())
+        );
+        assert!(modpack_runtime_dependencies(&HashMap::new()).is_err());
     }
 }

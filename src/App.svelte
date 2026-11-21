@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { fade, fly, slide } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
-  import { isTauri, invoke } from "@tauri-apps/api/core";
+  import { convertFileSrc, isTauri, invoke } from "@tauri-apps/api/core";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import DOMPurify from "dompurify";
@@ -55,6 +55,8 @@
     path: string;
     filesInstalled: number;
     versionNumber: string;
+    minecraftVersion: string;
+    loader: string;
   };
   type LauncherInstance = {
     name: string;
@@ -67,7 +69,25 @@
     servers: { name: string; address: string; lastPlayed: string }[];
     minecraftVersion?: string;
     loader?: string;
+    memoryGb?: number;
+    windowWidth?: number;
+    windowHeight?: number;
     installedProjects?: InstalledProject[];
+  };
+  type InstanceRuntime = {
+    instanceName: string;
+    status: "preparing" | "running" | "stopping" | "stopped" | "crashed" | "error";
+    pid: number | null;
+    exitCode: number | null;
+    logs: string[];
+  };
+  type LockerOutfit = {
+    name: string;
+    style: string;
+    category: string;
+    favorite: boolean;
+    tags: string[];
+    imagePath?: string;
   };
   type SettingsSection =
     | "appearance"
@@ -181,7 +201,26 @@
   let instanceTagFilter: string | null = null;
   let instanceSort: "name" | "version" | "recent" = "name";
   let selectedInstanceName = "For PvP";
-  let instanceMode: "single" | "multi" = "multi";
+  let instanceStateLoaded = false;
+  let instanceSavePending = false;
+  let runtimeByInstance: Record<string, InstanceRuntime> = {};
+  let launchPendingName = "";
+  let logsInstanceName = "";
+  let instanceConfigOpen = false;
+  let instanceConfigName = "";
+  let instanceConfigMemory = 4;
+  let instanceConfigWidth = 854;
+  let instanceConfigHeight = 480;
+  let groupSelectionMode = false;
+  let groupSelectedNames: string[] = [];
+  let addServerOpen = false;
+  let newServerName = "";
+  let newServerAddress = "";
+  let newServerInstance = "";
+  let lockerTagFilter = "";
+  let newOutfitName = "";
+  let newOutfitTags = "";
+  let newOutfitType: "slim" | "classic" = "classic";
   let lockerQuery = "";
   let lockerCategory = "Skins";
   let lockerFavoritesOnly = false;
@@ -257,6 +296,7 @@
   let groupCreatorOpen = false;
   let newGroupName = "";
   let lockerFileInput: HTMLInputElement | undefined;
+  let lockerImportOpen = false;
 
   $: activeAccount = accountState.accounts.find(
     (account) => account.uuid === accountState.activeAccountUuid,
@@ -290,8 +330,13 @@
     void loadSettings();
     void reloadAccountState();
     loadSavedLooks();
+    loadSavedOutfits();
     loadSavedInstances();
+    const runtimeTimer = window.setInterval(() => {
+      if (instances.length) void refreshInstanceRuntimes();
+    }, 2500);
     return () => {
+      window.clearInterval(runtimeTimer);
       if (noticeTimer !== undefined) window.clearTimeout(noticeTimer);
       if (exploreDebounceTimer !== undefined) window.clearTimeout(exploreDebounceTimer);
       exploreAbortController?.abort();
@@ -444,6 +489,9 @@
       typeof value.lastPlayedRank === "number" &&
       Array.isArray(value.worlds) &&
       Array.isArray(value.servers) &&
+      (value.memoryGb === undefined || typeof value.memoryGb === "number") &&
+      (value.windowWidth === undefined || typeof value.windowWidth === "number") &&
+      (value.windowHeight === undefined || typeof value.windowHeight === "number") &&
       (value.installedProjects === undefined ||
         (Array.isArray(value.installedProjects) &&
           value.installedProjects.every(
@@ -457,30 +505,85 @@
     );
   }
 
-  function loadSavedInstances() {
+  async function loadSavedInstances() {
     try {
       const saved = window.localStorage.getItem("starply-instances");
-      if (!saved) return;
-      const parsed: unknown = JSON.parse(saved);
-      if (!Array.isArray(parsed) || !parsed.every(isLauncherInstance)) {
+      const legacyInstances: unknown = saved ? JSON.parse(saved) : null;
+      if (
+        saved &&
+        (!Array.isArray(legacyInstances) || !legacyInstances.every(isLauncherInstance))
+      ) {
         throw new Error("A lista de instâncias salvas tem um formato inválido.");
       }
-      instances = parsed;
+
+      const result = await invoke<unknown>("load_instances", {
+        legacyInstances,
+        defaultInstances,
+      });
+      if (
+        !isRecord(result) ||
+        !Array.isArray(result.instances) ||
+        !result.instances.every(isLauncherInstance)
+      ) {
+        throw new Error("O arquivo de instâncias tem um formato inválido.");
+      }
+      instances = result.instances;
+      instanceStateLoaded = true;
+      if (saved) {
+        try {
+          window.localStorage.removeItem("starply-instances");
+        } catch (error) {
+          console.error("Não foi possível remover a cópia importada das instâncias.", error);
+        }
+      }
     } catch (error) {
       showNotice("Não foi possível carregar as instâncias salvas.");
       console.error("Falha ao carregar as instâncias do launcher.", error);
     }
   }
 
-  function persistInstances(nextInstances: LauncherInstance[]): boolean {
+  async function persistInstances(nextInstances: LauncherInstance[]): Promise<boolean> {
+    if (!instanceStateLoaded || instanceSavePending) {
+      itemActionError = instanceStateLoaded
+        ? "Aguarde o salvamento atual das instâncias."
+        : "As instâncias ainda não foram carregadas.";
+      showNotice(itemActionError);
+      return false;
+    }
+
+    async function refreshInstanceRuntimes() {
+      const names = new Set([
+        ...instances.map((instance) => instance.name),
+        ...(logsInstanceName ? [logsInstanceName] : []),
+      ]);
+      for (const instanceName of names) {
+        try {
+          const runtime = await invoke<InstanceRuntime>("get_minecraft_runtime", { instanceName });
+          runtimeByInstance = { ...runtimeByInstance, [instanceName]: runtime };
+        } catch (error) {
+          console.error(`Não foi possível consultar a instância "${instanceName}".`, error);
+        }
+      }
+    }
+    instanceSavePending = true;
     try {
-      window.localStorage.setItem("starply-instances", JSON.stringify(nextInstances));
-      instances = nextInstances;
+      const result = await invoke<unknown>("save_instances", { instances: nextInstances });
+      if (
+        !isRecord(result) ||
+        !Array.isArray(result.instances) ||
+        !result.instances.every(isLauncherInstance)
+      ) {
+        throw new Error("O backend retornou um arquivo de instâncias inválido.");
+      }
+      instances = result.instances;
       return true;
     } catch (error) {
-      itemActionError = "Não foi possível salvar as instâncias neste dispositivo.";
+      itemActionError = "Não foi possível salvar as instâncias na pasta de dados do aplicativo.";
+      showNotice(itemActionError);
       console.error("Falha ao salvar as instâncias do launcher.", error);
       return false;
+    } finally {
+      instanceSavePending = false;
     }
   }
 
@@ -788,7 +891,9 @@
       const result = await fetchProjectInfo(project);
       projectActionProject = result.project;
       exploreProjectVersions = result.versions;
-      selectedInstanceForProject = instances[0]?.name ?? "";
+      selectedInstanceForProject = instances.find((instance) => instance.name === selectedInstance.name)?.name
+        ?? instances[0]?.name
+        ?? "";
       const targetInstance = action === "install"
         ? instances.find((instance) => instance.name === selectedInstanceForProject)
         : undefined;
@@ -883,6 +988,10 @@
         loader: selectedLoader,
         worldName: selectedWorldName,
       });
+      const installedMinecraftVersion = installResult.minecraftVersion || selectedGameVersion;
+      const installedLoader = exploreCategory === "modpack"
+        ? installResult.loader
+        : installResult.loader || selectedLoader;
       const installedProject: InstalledProject = {
         projectId: projectActionProject.project_id,
         title: projectActionProject.title,
@@ -893,15 +1002,15 @@
       if (projectAction === "create-instance") {
         const newInstance: LauncherInstance = {
           name: instanceName,
-          version: `${selectedLoader ? `${formatLoaderName(selectedLoader)} ` : ""}${selectedGameVersion}`,
+          version: `${installedLoader ? `${formatLoaderName(installedLoader)} ` : ""}${installedMinecraftVersion}`,
           style: "purple",
-          tags: [formatLoaderName(selectedLoader), "Modpack"].filter(Boolean),
+          tags: [formatLoaderName(installedLoader), "Modpack"].filter(Boolean),
           lastPlayed: "Nunca",
           lastPlayedRank: 0,
           worlds: [],
           servers: [],
-          minecraftVersion: selectedGameVersion,
-          loader: selectedLoader,
+          minecraftVersion: installedMinecraftVersion,
+          loader: installedLoader,
           installedProjects: [installedProject],
         };
         updatedInstances = [...instances, newInstance];
@@ -911,9 +1020,9 @@
           instance.name === instanceName
             ? {
                 ...instance,
-                minecraftVersion: selectedGameVersion,
-                loader: selectedLoader,
-                version: `${selectedLoader ? `${formatLoaderName(selectedLoader)} ` : ""}${selectedGameVersion}`,
+                minecraftVersion: installedMinecraftVersion,
+                loader: installedLoader,
+                version: `${installedLoader ? `${formatLoaderName(installedLoader)} ` : ""}${installedMinecraftVersion}`,
                 installedProjects: [
                   ...(instance.installedProjects ?? []).filter(
                     (item) => item.projectId !== installedProject.projectId,
@@ -924,7 +1033,7 @@
             : instance,
         );
       }
-      if (!persistInstances(updatedInstances)) {
+      if (!(await persistInstances(updatedInstances))) {
         throw new Error("Não foi possível salvar as alterações das instâncias.");
       }
       projectActionNotice = `${installResult.filesInstalled} arquivo(s) instalado(s) em ${installResult.path}`;
@@ -1009,7 +1118,7 @@
       "top" | "bottom",
       "left" | "center" | "right",
     ];
-    const top = vertical === "top" ? "20px" : "auto";
+    const top = vertical === "top" ? "calc(var(--topbar-height) + 12px)" : "auto";
     const bottom = vertical === "bottom" ? "20px" : "auto";
     const left = horizontal === "left" ? "20px" : horizontal === "center" ? "50%" : "auto";
     const right = horizontal === "right" ? "20px" : "auto";
@@ -1035,6 +1144,18 @@
   function markAllNotificationsRead() {
     activityNotifications = activityNotifications.map((item) => ({ ...item, read: true }));
     messageNotifications = messageNotifications.map((item) => ({ ...item, read: true }));
+  }
+
+  function markNotificationRead(kind: NotificationKind, id: number) {
+    if (kind === "activity") {
+      activityNotifications = activityNotifications.map((item) =>
+        item.id === id ? { ...item, read: true } : item,
+      );
+    } else {
+      messageNotifications = messageNotifications.map((item) =>
+        item.id === id ? { ...item, read: true } : item,
+      );
+    }
   }
 
   function toggleNotificationGroup(kind: NotificationKind) {
@@ -1440,6 +1561,16 @@
 
   function openItemContextMenu(event: MouseEvent, kind: ItemKind, name: string) {
     event.preventDefault();
+    if (kind === "instance") {
+      if (!groupSelectionMode) groupSelectionMode = true;
+      toggleGroupInstance(name);
+      return;
+    }
+    openItemActions(event, kind, name);
+  }
+
+  function openItemActions(event: MouseEvent, kind: ItemKind, name: string) {
+    event.preventDefault();
     const zoom = settings.zoom / 100;
     const viewportWidth = window.innerWidth / zoom;
     const viewportHeight = window.innerHeight / zoom;
@@ -1474,7 +1605,7 @@
     itemActionError = "";
   }
 
-  function saveItemEdit(event: SubmitEvent) {
+  async function saveItemEdit(event: SubmitEvent) {
     event.preventDefault();
     if (!itemEditor) return;
     const nextName = itemNameDraft.trim();
@@ -1493,14 +1624,15 @@
     }
 
     if (itemEditor.kind === "instance") {
-      if (!persistInstances(instances.map((instance) =>
+      if (!(await persistInstances(instances.map((instance) =>
           instance.name === itemEditor?.name ? { ...instance, name: nextName } : instance,
-        ))) return;
+        )))) return;
       if (selectedInstanceName === itemEditor.name) selectedInstanceName = nextName;
     } else {
-      outfits = outfits.map((outfit) =>
+      const updatedOutfits = outfits.map((outfit) =>
         outfit.name === itemEditor?.name ? { ...outfit, name: nextName } : outfit,
       );
+      if (!persistOutfits(updatedOutfits)) return;
       if (selectedOutfitName === itemEditor.name) selectedOutfitName = nextName;
       if (appliedOutfitName === itemEditor.name) appliedOutfitName = nextName;
       if (savedLookNames.includes(itemEditor.name)) {
@@ -1518,7 +1650,7 @@
     itemActionError = "";
   }
 
-  function confirmItemDeletion() {
+  async function confirmItemDeletion() {
     if (!itemPendingDeletion) return;
     const target = itemPendingDeletion;
     if (target.kind === "instance") {
@@ -1526,10 +1658,10 @@
         itemActionError = "O launcher precisa manter pelo menos uma instância.";
         return;
       }
-      if (!persistInstances(instances.filter((instance) => instance.name !== target.name))) return;
+      if (!(await persistInstances(instances.filter((instance) => instance.name !== target.name)))) return;
       if (selectedInstanceName === target.name) selectedInstanceName = instances[0].name;
     } else {
-      outfits = outfits.filter((outfit) => outfit.name !== target.name);
+      if (!persistOutfits(outfits.filter((outfit) => outfit.name !== target.name))) return;
       if (savedLookNames.includes(target.name)) {
         persistSavedLookNames(savedLookNames.filter((name) => name !== target.name));
       }
@@ -1584,63 +1716,221 @@
     }, 3500);
   }
 
-  function launchInstance(name: string) {
+  async function launchInstance(name: string) {
     selectedInstanceName = name;
     const instance = instances.find((item) => item.name === name);
     if (!instance) {
       showNotice("A instância selecionada não foi encontrada.");
       return;
     }
+    const runtime = runtimeByInstance[name];
+    if (runtime?.status === "running") {
+      try {
+        const stopped = await invoke<InstanceRuntime>("stop_minecraft", { instanceName: name });
+        runtimeByInstance = { ...runtimeByInstance, [name]: stopped };
+      } catch (error) {
+        showNotice(`Não foi possível parar a instância: ${getErrorMessage(error)}`);
+        console.error(`Falha ao parar a instância "${name}".`, error);
+      }
+      return;
+    }
+    if (launchPendingName === name || runtime?.status === "stopping") return;
     if (!activeAccount) {
       showNotice("Adicione uma conta antes de iniciar o Minecraft.");
       openAccountModal();
       return;
     }
-    void (async () => {
-      try {
-        const result = await invoke<string>("launch_minecraft", {
-          instanceName: instance.name,
-          minecraftVersion: instance.minecraftVersion ?? getInstanceMinecraftVersion(instance),
-          loader: instance.loader ?? getInstanceLoader(instance),
-          username: activeAccount.username,
-          uuid: activeAccount.uuid,
-          memoryGb: settings.memory,
-          serverAddress: null,
-        });
-        showNotice(result);
-      } catch (error) {
-        showNotice(`Não foi possível iniciar o Minecraft: ${getErrorMessage(error)}`);
-      }
-    })();
+    launchPendingName = name;
+    runtimeByInstance = {
+      ...runtimeByInstance,
+      [name]: {
+        instanceName: name,
+        status: "preparing",
+        pid: null,
+        exitCode: null,
+        logs: [],
+      },
+    };
+    try {
+      const result = await invoke<InstanceRuntime>("launch_minecraft", {
+        instanceName: instance.name,
+        minecraftVersion: instance.minecraftVersion ?? getInstanceMinecraftVersion(instance),
+        loader: instance.loader ?? getInstanceLoader(instance),
+        storageMode: settings.instanceStorageMode,
+        username: activeAccount.username,
+        uuid: activeAccount.uuid,
+        memoryGb: instance.memoryGb ?? settings.memory,
+        serverAddress: null,
+        windowWidth: instance.windowWidth ?? 854,
+        windowHeight: instance.windowHeight ?? 480,
+      });
+      runtimeByInstance = { ...runtimeByInstance, [name]: result };
+      showNotice(`Minecraft iniciado para "${name}".`);
+      void persistInstances(instances.map((saved) =>
+        saved.name === name
+          ? { ...saved, lastPlayed: "Agora", lastPlayedRank: Date.now() }
+          : saved,
+      ));
+    } catch (error) {
+      runtimeByInstance = {
+        ...runtimeByInstance,
+        [name]: { ...runtimeByInstance[name], status: "error", logs: [getErrorMessage(error)] },
+      };
+      showNotice(`Não foi possível iniciar o Minecraft: ${getErrorMessage(error)}`);
+    } finally {
+      launchPendingName = "";
+    }
   }
 
-  function launchInstanceOnServer(instanceName: string, serverAddress: string) {
-    const instance = instances.find((item) => item.name === instanceName);
-    if (!instance) {
-      showNotice("A instância selecionada não foi encontrada.");
+  function openInstanceConfiguration(name = selectedInstance.name) {
+    const instance = instances.find((item) => item.name === name);
+    if (!instance) return;
+    instanceConfigName = name;
+    instanceConfigMemory = instance.memoryGb ?? settings.memory;
+    instanceConfigWidth = instance.windowWidth ?? 854;
+    instanceConfigHeight = instance.windowHeight ?? 480;
+    instanceConfigOpen = true;
+  }
+
+  async function saveInstanceConfiguration(event: SubmitEvent) {
+    event.preventDefault();
+    const width = Math.round(instanceConfigWidth);
+    const height = Math.round(instanceConfigHeight);
+    const memory = Number(instanceConfigMemory);
+    if (!Number.isInteger(memory) || memory < 2 || memory > 16) {
+      showNotice("A memória deve ficar entre 2 e 16 GB.");
       return;
     }
+    if (width < 320 || width > 7680 || height < 240 || height > 4320) {
+      showNotice("A resolução deve ficar entre 320×240 e 7680×4320.");
+      return;
+    }
+    const saved = await persistInstances(instances.map((instance) =>
+      instance.name === instanceConfigName
+        ? {
+            ...instance,
+            memoryGb: memory,
+            windowWidth: width,
+            windowHeight: height,
+          }
+        : instance,
+    ));
+    if (saved) {
+      instanceConfigOpen = false;
+      showNotice(`Configurações de "${instanceConfigName}" salvas.`);
+    }
+  }
+
+  async function openInstanceContentFolder(folder: "mods" | "resourcepacks") {
+    try {
+      await invoke("open_instance_folder", {
+        instanceName: instanceConfigName,
+        storageMode: settings.instanceStorageMode,
+        folder,
+      });
+    } catch (error) {
+      showNotice(`Não foi possível abrir a pasta: ${getErrorMessage(error)}`);
+    }
+  }
+
+  async function openInstanceLogs(name: string) {
+    logsInstanceName = name;
+    try {
+      const runtime = await invoke<InstanceRuntime>("get_minecraft_runtime", { instanceName: name });
+      runtimeByInstance = { ...runtimeByInstance, [name]: runtime };
+    } catch (error) {
+      showNotice(`Não foi possível carregar os logs: ${getErrorMessage(error)}`);
+    }
+  }
+
+  function openServerCreator() {
+    newServerName = "";
+    newServerAddress = "";
+    newServerInstance = selectedInstance.name;
+    addServerOpen = true;
+  }
+
+  async function saveServer(event: SubmitEvent) {
+    event.preventDefault();
+    const name = newServerName.trim();
+    const address = newServerAddress.trim();
+    if (!name || !address || /[\\/\s]/.test(address)) {
+      showNotice("Informe um nome e um endereço de servidor válido.");
+      return;
+    }
+    const updated = instances.map((instance) => {
+      if (instance.name !== newServerInstance) return instance;
+      const servers = instance.servers.filter((server) => server.address.toLowerCase() !== address.toLowerCase());
+      return { ...instance, servers: [{ name, address, lastPlayed: "Nunca" }, ...servers] };
+    });
+    if (await persistInstances(updated)) {
+      addServerOpen = false;
+      showNotice(`Servidor "${name}" salvo em "${newServerInstance}".`);
+    }
+  }
+
+  async function joinServer(instanceName: string, serverAddress: string) {
+    const instance = instances.find((item) => item.name === instanceName);
+    if (!instance) return;
+    selectedInstanceName = instanceName;
     if (!activeAccount) {
       showNotice("Adicione uma conta antes de iniciar o Minecraft.");
       openAccountModal();
       return;
     }
-    void (async () => {
-      try {
-        const result = await invoke<string>("launch_minecraft", {
-          instanceName: instance.name,
-          minecraftVersion: instance.minecraftVersion ?? getInstanceMinecraftVersion(instance),
-          loader: instance.loader ?? getInstanceLoader(instance),
-          username: activeAccount.username,
-          uuid: activeAccount.uuid,
-          memoryGb: settings.memory,
-          serverAddress,
-        });
-        showNotice(result);
-      } catch (error) {
-        showNotice(`Não foi possível entrar no servidor: ${getErrorMessage(error)}`);
-      }
-    })();
+    try {
+      launchPendingName = instanceName;
+      runtimeByInstance = {
+        ...runtimeByInstance,
+        [instanceName]: {
+          instanceName,
+          status: "preparing",
+          pid: null,
+          exitCode: null,
+          logs: [],
+        },
+      };
+      const runtime = await invoke<InstanceRuntime>("launch_minecraft", {
+        instanceName,
+        minecraftVersion: instance.minecraftVersion ?? getInstanceMinecraftVersion(instance),
+        loader: instance.loader ?? getInstanceLoader(instance),
+        storageMode: settings.instanceStorageMode,
+        username: activeAccount.username,
+        uuid: activeAccount.uuid,
+        memoryGb: instance.memoryGb ?? settings.memory,
+        serverAddress,
+        windowWidth: instance.windowWidth ?? 854,
+        windowHeight: instance.windowHeight ?? 480,
+      });
+      runtimeByInstance = { ...runtimeByInstance, [instanceName]: runtime };
+      await persistInstances(instances.map((item) =>
+        item.name === instanceName
+          ? {
+              ...item,
+              lastPlayed: "Agora",
+              lastPlayedRank: Date.now(),
+              servers: item.servers.map((server) =>
+                server.address === serverAddress ? { ...server, lastPlayed: "Agora" } : server,
+              ),
+            }
+          : item,
+      ));
+    } catch (error) {
+      const message = getErrorMessage(error);
+      runtimeByInstance = {
+        ...runtimeByInstance,
+        [instanceName]: {
+          instanceName,
+          status: "error",
+          pid: null,
+          exitCode: null,
+          logs: [message],
+        },
+      };
+      showNotice(`Não foi possível entrar no servidor: ${message}`);
+    } finally {
+      launchPendingName = "";
+    }
   }
 
   function openInstanceCreator() {
@@ -1650,7 +1940,7 @@
     instanceCreatorOpen = true;
   }
 
-  function createStandaloneInstance(event: SubmitEvent) {
+  async function createStandaloneInstance(event: SubmitEvent) {
     event.preventDefault();
     const name = newStandaloneInstanceName.trim();
     if (name.length < 2 || name.length > 40) {
@@ -1674,7 +1964,7 @@
       loader: newStandaloneLoader,
       installedProjects: [],
     };
-    if (!persistInstances([...instances, nextInstance])) return;
+    if (!(await persistInstances([...instances, nextInstance]))) return;
     selectedInstanceName = name;
     instanceCreatorOpen = false;
     showNotice(`A instância "${name}" foi criada.`);
@@ -1697,10 +1987,19 @@
       showNotice("Já existe um grupo com esse nome.");
       return;
     }
-    groups.push({ name, instances: instances.map((instance) => instance.name) });
+    const selectedNames = groupSelectedNames.filter((selected) =>
+      instances.some((instance) => instance.name === selected),
+    );
+    if (!selectedNames.length) {
+      showNotice("Selecione ao menos uma instância para o grupo.");
+      return;
+    }
+    groups.push({ name, instances: selectedNames });
     try {
       window.localStorage.setItem("starply-instance-groups", JSON.stringify(groups));
       groupCreatorOpen = false;
+      groupSelectionMode = false;
+      groupSelectedNames = [];
       showNotice(`O grupo "${name}" foi criado.`);
     } catch (error) {
       showNotice("Não foi possível salvar o grupo.");
@@ -1735,6 +2034,26 @@
     selectedInstanceName = name;
   }
 
+  function toggleGroupInstance(name: string) {
+    groupSelectedNames = groupSelectedNames.includes(name)
+      ? groupSelectedNames.filter((selected) => selected !== name)
+      : [...groupSelectedNames, name];
+  }
+
+  function handleGroupButton() {
+    if (!groupSelectionMode) {
+      groupSelectionMode = true;
+      groupSelectedNames = [];
+      showNotice("Clique com o botão direito nas instâncias ou use os seletores para escolher o grupo.");
+      return;
+    }
+    if (groupSelectedNames.length) {
+      openGroupCreator();
+      return;
+    }
+    groupSelectionMode = false;
+  }
+
   function openInstanceMenu(menu: "tags" | "filters") {
     activeInstanceMenu = activeInstanceMenu === menu ? null : menu;
   }
@@ -1745,6 +2064,57 @@
 
   function selectOutfit(name: string) {
     selectedOutfitName = name;
+  }
+
+  function getOutfitImage(outfit: LockerOutfit, size: number) {
+    if (outfit.imagePath && isTauri()) return convertFileSrc(outfit.imagePath);
+    return `https://mc-heads.net/body/${encodeURIComponent(activeAccount?.username ?? outfit.name)}/${size}.png`;
+  }
+
+  function toggleOutfitFavorite(name: string, event: MouseEvent) {
+    event.stopPropagation();
+    const updated = outfits.map((outfit) =>
+      outfit.name === name ? { ...outfit, favorite: !outfit.favorite } : outfit,
+    );
+    persistOutfits(updated);
+  }
+
+  function persistOutfits(updated: LockerOutfit[]) {
+    try {
+      window.localStorage.setItem("starply-outfits", JSON.stringify(updated));
+      outfits = updated;
+      return true;
+    } catch (error) {
+      showNotice("Não foi possível salvar os visuais neste dispositivo.");
+      console.error("Falha ao salvar visuais.", error);
+      return false;
+    }
+  }
+
+  function loadSavedOutfits() {
+    try {
+      const saved = window.localStorage.getItem("starply-outfits");
+      if (!saved) return;
+      const parsed: unknown = JSON.parse(saved);
+      if (
+        !Array.isArray(parsed) ||
+        !parsed.every((outfit) =>
+          isRecord(outfit) &&
+          typeof outfit.name === "string" &&
+          typeof outfit.style === "string" &&
+          typeof outfit.category === "string" &&
+          typeof outfit.favorite === "boolean" &&
+          isStringArray(outfit.tags) &&
+          (outfit.imagePath === undefined || typeof outfit.imagePath === "string"),
+        )
+      ) {
+        throw new Error("Os visuais salvos têm um formato inválido.");
+      }
+      outfits = parsed as LockerOutfit[];
+    } catch (error) {
+      showNotice("Não foi possível carregar os visuais salvos.");
+      console.error("Falha ao carregar os visuais salvos.", error);
+    }
   }
 
   function loadSavedLooks() {
@@ -1792,13 +2162,31 @@
     }
     try {
       const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
-      const name = selectedOutfitName.trim() || activeAccount?.username || "Visual";
+      const name = newOutfitName.trim();
+      if (!name) {
+        showNotice("Informe um nome para o visual.");
+        return;
+      }
       const path = await invoke<string>("save_locker_asset", {
         kind,
         name,
         filename: file.name,
         bytes,
       });
+      const nextOutfits = [
+        ...outfits.filter((outfit) => outfit.name !== name),
+        {
+          name,
+          style: newOutfitType,
+          category: lockerCategory,
+          favorite: false,
+          tags: newOutfitTags.split(",").map((tag) => tag.trim()).filter(Boolean),
+          imagePath: path,
+        },
+      ];
+      if (!persistOutfits(nextOutfits)) return;
+      selectedOutfitName = name;
+      lockerImportOpen = false;
       showNotice(`${kind === "skins" ? "Skin" : "Capa"} salva em ${path}`);
     } catch (error) {
       showNotice(`Não foi possível importar o visual: ${getErrorMessage(error)}`);
@@ -1939,11 +2327,6 @@
     { id: "food", label: "Comida" },
   ];
 
-  const servers = [
-    { name: "Hypixel", address: "hypixel.net", theme: "hypixel" },
-    { name: "Mush", address: "mushmc.com.br", theme: "mush" },
-  ];
-
   const defaultInstances: LauncherInstance[] = [
     {
       name: "For PvP",
@@ -1956,10 +2339,7 @@
         { name: "Sobrevivência", lastPlayed: "Ontem" },
         { name: "Ilha do céu", lastPlayed: "Há 3 dias" },
       ],
-      servers: [
-        { name: "Hypixel", address: "mc.hypixel.net", lastPlayed: "Hoje" },
-        { name: "Mush", address: "mush.com.br", lastPlayed: "Há 2 dias" },
-      ],
+      servers: [],
     },
     {
       name: "Legacy",
@@ -1969,14 +2349,14 @@
       lastPlayed: "Há 2 semanas",
       lastPlayedRank: 1,
       worlds: [{ name: "Mundo antigo", lastPlayed: "Há 2 semanas" }],
-      servers: [{ name: "KaizenMC", address: "kaizenmc.gg", lastPlayed: "Há 2 semanas" }],
+      servers: [],
     },
   ];
   let instances: LauncherInstance[] = [...defaultInstances];
 
-  let outfits = [
-    { name: "Thxago", style: "gold", category: "Skins", favorite: true },
-    { name: "Vicsoni", style: "brown", category: "Skins", favorite: false },
+  let outfits: LockerOutfit[] = [
+    { name: "Thxago", style: "classic", category: "Skins", favorite: true, tags: [] },
+    { name: "Vicsoni", style: "classic", category: "Skins", favorite: false, tags: [] },
   ];
 
   const instanceTags = ["PvP", "Fabric", "Legacy", "Forge"];
@@ -2036,6 +2416,8 @@
 
   let filteredInstances = instances;
   let filteredOutfits = outfits;
+  let recentServers: { name: string; address: string; instanceName: string; theme: string; rank: number }[] = [];
+  let outfitTags: string[] = [];
   let selectedInstance = instances[0];
   $: filteredInstances = instances
     .filter((instance) => instance.name.toLowerCase().includes(instanceQuery.trim().toLowerCase()))
@@ -2051,8 +2433,25 @@
       (outfit.category === lockerCategory ||
         (lockerCategory === "Looks" && savedLookNames.includes(outfit.name))) &&
       outfit.name.toLowerCase().includes(lockerQuery.trim().toLowerCase()) &&
+      (!lockerTagFilter || outfit.tags.includes(lockerTagFilter)) &&
       (!lockerFavoritesOnly || outfit.favorite),
   );
+  $: recentServers = instances
+    .flatMap((instance) =>
+      instance.servers
+        .map((server) => ({ ...server, instanceName: instance.name, theme: "hypixel", rank: instance.lastPlayedRank })),
+    )
+    .filter((server) =>
+      !["mc.hypixel.net", "hypixel.net", "mush.com.br", "mushmc.com.br", "kaizenmc.gg"].includes(
+        server.address.toLowerCase(),
+      ),
+    )
+    .sort((left, right) => right.rank - left.rank)
+    .filter((server, index, list) =>
+      list.findIndex((entry) => entry.address.toLowerCase() === server.address.toLowerCase()) === index,
+    )
+    .slice(0, 4);
+  $: outfitTags = [...new Set(outfits.flatMap((outfit) => outfit.tags))].sort();
   $: selectedInstance =
     instances.find((instance) => instance.name === selectedInstanceName) ??
     filteredInstances[0] ??
@@ -2134,6 +2533,7 @@
                 <article class:unread={!notification.read} class="notification-item">
                   <span class="notification-marker"><Icon name="notifications" /></span>
                   <div><strong>{notification.title}</strong><small>{notification.message}</small></div>
+                  <button class="mark-notifications-read" type="button" aria-label="Marcar esta atividade como lida" disabled={notification.read} onclick={() => markNotificationRead("activity", notification.id)}><Icon name="applied" /></button>
                 </article>
               {:else}
                 <p class="notification-empty">Nenhuma atividade no momento.</p>
@@ -2149,6 +2549,7 @@
                 <article class:unread={!notification.read} class="notification-item">
                   <span class="notification-marker"><Icon name="notifications" /></span>
                   <div><strong>{notification.title}</strong><small>{notification.message}</small></div>
+                  <button class="mark-notifications-read" type="button" aria-label="Marcar esta mensagem como lida" disabled={notification.read} onclick={() => markNotificationRead("message", notification.id)}><Icon name="applied" /></button>
                 </article>
               {:else}
                 <p class="notification-empty">Nenhuma mensagem nova.</p>
@@ -2412,10 +2813,10 @@
               <div class="hero-copy">
                 <h1>Olá, {activeAccount?.username ?? "jogador"}</h1>
                 <div class="hero-actions">
-                  <button class="button button-green" type="button" onclick={() => launchInstance("For PvP")}><Icon name="play" /> Jogar agora</button>
-                  <button class="button button-soft" type="button" aria-label="Configurações da versão" title="Configurações" onclick={openSettingsModal}><Icon name="versionSettings" /></button>
+                  <button class="button button-green" type="button" onclick={() => void launchInstance(selectedInstance.name)}><Icon name="play" /> Jogar agora</button>
+                  <button class="button button-soft" type="button" aria-label="Configurações da instância" title="Configurações da instância" onclick={() => openInstanceConfiguration()}><Icon name="versionSettings" /></button>
                 </div>
-                <p class="version-note">Minecraft Java · 1.21.11 · Fabric</p>
+                <p class="version-note">Minecraft Java · {selectedInstance.version}</p>
               </div>
               <img class="mc-player-model hero-character" src={`https://mc-heads.net/body/${encodeURIComponent(activeAccount?.username ?? "Steve")}/180.png`} alt="" loading="lazy" />
               <div class="hero-orbit orbit-one"></div>
@@ -2425,15 +2826,17 @@
             <section class="servers-section">
               <div class="section-heading">
                 <div><p class="eyebrow">VOLTAR A JOGAR</p><h2>Servidores recentes <span>›</span></h2></div>
-                <button class="text-button" type="button" onclick={() => showNotice("A lista completa de servidores ainda não está disponível.")}><Icon name="viewAll" /> Ver todos</button>
+                <button class="button button-dark add-server-button" type="button" onclick={openServerCreator}><Icon name="newInstance" /> Adicionar servidor</button>
               </div>
               <div class="server-grid">
-                {#each servers as server}
-                  <article class="server-card" class:server-hypixel={server.theme === "hypixel"} class:server-mush={server.theme === "mush"}>
-                    <div class="server-emblem">{server.theme === "mush" ? "M" : "H"}</div>
+                {#each recentServers as server}
+                  <article class="server-card">
+                    <div class="server-emblem">S</div>
                     <div class="server-copy"><h3>{server.name}</h3><span>{server.address}</span></div>
-                    <button class="round-play" type="button" aria-label={"Jogar em " + server.name} onclick={() => launchInstanceOnServer("For PvP", server.address)}><Icon name="serverPlay" /></button>
+                    <button class="round-play" type="button" aria-label={"Jogar em " + server.name} onclick={() => void joinServer(server.instanceName, server.address)}><Icon name="serverPlay" /></button>
                   </article>
+                {:else}
+                  <p class="server-empty-note">Os servidores que você adicionar e visitar aparecerão aqui.</p>
                 {/each}
               </div>
             </section>
@@ -2449,10 +2852,12 @@
               <div class="section-heading compact">
                 <h2><button class="recent-heading-link" type="button" onclick={showMostRecentInstances}>Últimas instâncias <span>›</span></button></h2>
               </div>
-              <div class="recent-instance">
-                <div class="instance-swatch"></div><div><h3>For PvP</h3><span>Fabric 1.21.11</span></div>
-                <button class="round-play small" type="button" aria-label="Abrir For PvP" onclick={() => showInstance("For PvP")}><Icon name="recentPlay" /></button>
-              </div>
+              {#each instances.slice().sort((left, right) => right.lastPlayedRank - left.lastPlayedRank).slice(0, 3) as instance}
+                <div class="recent-instance">
+                  <div class="instance-swatch"></div><div><h3>{instance.name}</h3><span>{instance.version}</span></div>
+                  <button class="round-play small" type="button" aria-label={"Abrir " + instance.name} onclick={() => showInstance(instance.name)}><Icon name="recentPlay" /></button>
+                </div>
+              {/each}
             </section>
           </aside>
         </div>
@@ -2480,7 +2885,7 @@
                   </div>
                 {/if}
               </div>
-              <button class="button button-dark" type="button" onclick={openGroupCreator}><Icon name="group" /> Criar grupo</button>
+              <button class="button button-dark" type="button" onclick={handleGroupButton}><Icon name="group" /> {groupSelectionMode ? (groupSelectedNames.length ? `Criar grupo (${groupSelectedNames.length})` : "Cancelar seleção") : "Selecionar para grupo"}</button>
               <button class="button button-purple" type="button" onclick={openInstanceCreator}><Icon name="newInstance" /> Nova instância</button>
             </div>
             <p class="instance-result-count">{filteredInstances.length} instâncias</p>
@@ -2489,7 +2894,11 @@
                 <article class="instance-card" class:instance-selected={selectedInstance.name === instance.name} class:instance-blue={instance.style === "blue"} class:instance-purple={instance.style === "purple"} oncontextmenu={(event) => openItemContextMenu(event, "instance", instance.name)}>
                   <button class="instance-card-hit-area" type="button" aria-label={`Selecionar ${instance.name}`} aria-pressed={selectedInstance.name === instance.name} onclick={() => selectInstance(instance.name)}></button>
                   <div class="instance-art"><span class="instance-monogram">{instance.name === "For PvP" ? "P" : "L"}</span><span class="instance-version">{instance.version}</span></div>
-                  <div class="instance-card-footer"><div><h2>{instance.name}</h2><p>{instance.version}</p></div><button class="round-play" type="button" aria-label={"Iniciar " + instance.name} onclick={() => launchInstance(instance.name)}><Icon name="instancePlay" /></button></div>
+                  <button class="instance-actions-button" type="button" aria-label={`Ações de ${instance.name}`} title="Editar ou excluir" onclick={(event) => openItemActions(event, "instance", instance.name)}><Icon name="settings" /></button>
+                  {#if groupSelectionMode}
+                    <button class:group-selected={groupSelectedNames.includes(instance.name)} class="group-select-toggle" type="button" aria-label={`${groupSelectedNames.includes(instance.name) ? "Remover" : "Adicionar"} ${instance.name} ${groupSelectedNames.includes(instance.name) ? "do" : "ao"} grupo`} aria-pressed={groupSelectedNames.includes(instance.name)} onclick={() => toggleGroupInstance(instance.name)}><Icon name="applied" /></button>
+                  {/if}
+                  <div class="instance-card-footer"><div><h2>{instance.name}</h2><p>{instance.version}</p></div><button class="round-play" type="button" aria-label={runtimeByInstance[instance.name]?.status === "running" ? `Parar ${instance.name}` : "Iniciar " + instance.name} onclick={() => void launchInstance(instance.name)}><Icon name={runtimeByInstance[instance.name]?.status === "running" ? "close" : "instancePlay"} /></button></div>
                 </article>
               {/each}
             </div>
@@ -2500,31 +2909,37 @@
             <h2>{selectedInstance.name}</h2>
             <div class="avatar-stage"><img class="mc-player-model detail-character" src={`https://mc-heads.net/body/${encodeURIComponent(activeAccount?.username ?? "Steve")}/220.png`} alt="" loading="lazy" /><span class="avatar-shadow"></span></div>
             <dl class="stats-list"><div><dt>Versão</dt><dd>{selectedInstance.version}</dd></div><div><dt>Projetos</dt><dd>{selectedInstance.installedProjects?.length ?? 0}</dd></div><div><dt>Última vez</dt><dd>{selectedInstance.lastPlayed}</dd></div></dl>
-            <div class="mode-switch" role="group" aria-label="Modo de jogo">
-              <button class:mode-active={instanceMode === "single"} type="button" aria-pressed={instanceMode === "single"} onclick={() => (instanceMode = "single")}>Um jogador</button>
-              <button class:mode-active={instanceMode === "multi"} type="button" aria-pressed={instanceMode === "multi"} onclick={() => (instanceMode = "multi")}>Multijogador</button>
+            <div class="instance-runtime-status" aria-live="polite">
+              <span class:runtime-active={runtimeByInstance[selectedInstance.name]?.status === "running"}></span>
+              {runtimeByInstance[selectedInstance.name]?.status === "running"
+                ? `Em execução · PID ${runtimeByInstance[selectedInstance.name].pid ?? "—"}`
+                : runtimeByInstance[selectedInstance.name]?.status === "stopping"
+                  ? "Encerrando o processo..."
+                : runtimeByInstance[selectedInstance.name]?.status === "preparing"
+                  ? "Preparando para iniciar..."
+                  : runtimeByInstance[selectedInstance.name]?.status === "crashed"
+                    ? `O jogo encerrou com código ${runtimeByInstance[selectedInstance.name].exitCode ?? "desconhecido"}`
+                    : runtimeByInstance[selectedInstance.name]?.status === "error"
+                      ? "Não foi possível verificar o estado do processo"
+                    : "Parada"}
             </div>
-            <section class="recent-plays" aria-label={instanceMode === "single" ? "Mundos recentes" : "Servidores recentes"}>
-              <p class="eyebrow">{instanceMode === "single" ? "MUNDOS RECENTES" : "SERVIDORES RECENTES"}</p>
-              {#if instanceMode === "single"}
-                {#each selectedInstance.worlds as world}
-                  <button class="recent-play-row" type="button" aria-label={`Abrir mundo ${world.name}`} onclick={() => launchInstance(selectedInstance.name)}>
-                    <span class="recent-entry-icon">M</span>
-                    <span class="recent-entry-copy"><strong>{world.name}</strong><small>{world.lastPlayed}</small></span>
-                    <Icon name="recentPlay" />
-                  </button>
-                {/each}
-              {:else}
-                {#each selectedInstance.servers as server}
-                  <button class="recent-play-row" type="button" aria-label={`Conectar a ${server.name}`} onclick={() => launchInstanceOnServer(selectedInstance.name, server.address)}>
-                    <span class="recent-entry-icon">S</span>
-                    <span class="recent-entry-copy"><strong>{server.name}</strong><small>{server.address} · {server.lastPlayed}</small></span>
-                    <Icon name="recentPlay" />
-                  </button>
-                {/each}
-              {/if}
-            </section>
-            <button class="button button-green start-button" type="button" onclick={() => launchInstance(selectedInstance.name)}><Icon name="launch" /> Iniciar instância</button>
+            {#if runtimeByInstance[selectedInstance.name]?.status === "preparing" || launchPendingName === selectedInstance.name}
+              <div class="instance-loading-track" aria-label="Preparação da instância em andamento"><span></span></div>
+            {/if}
+            <button class="button button-dark start-button" type="button" onclick={() => openInstanceConfiguration()}><Icon name="settings" /> Configurar instância</button>
+            <div class="instance-secondary-actions">
+              <button class="button button-soft" type="button" onclick={() => void openInstanceLogs(selectedInstance.name)}><Icon name="resources" /> Ver logs</button>
+              <button class="button button-green" type="button" disabled={launchPendingName === selectedInstance.name || runtimeByInstance[selectedInstance.name]?.status === "stopping"} onclick={() => void launchInstance(selectedInstance.name)}>
+                <Icon name={runtimeByInstance[selectedInstance.name]?.status === "running" ? "close" : "launch"} />
+                {runtimeByInstance[selectedInstance.name]?.status === "running"
+                  ? "Parar instância"
+                  : runtimeByInstance[selectedInstance.name]?.status === "stopping"
+                    ? "Parando..."
+                    : runtimeByInstance[selectedInstance.name]?.status === "preparing" || launchPendingName === selectedInstance.name
+                    ? "Preparando..."
+                    : "Iniciar instância"}
+              </button>
+            </div>
           </aside>
         </div>
       {:else if activePage === "locker"}
@@ -2541,38 +2956,41 @@
               </div>
               <div class="locker-tools">
                 <label class="search-box"><span>⌕</span><input type="search" bind:value={lockerQuery} aria-label="Buscar visuais" placeholder="Buscar..." /></label>
-                <button class:filter-active={activeLockerMenu === "tags"} class="icon-button" type="button" aria-label="Categorias" aria-expanded={activeLockerMenu === "tags"} onclick={() => openLockerMenu("tags")}><Icon name="tags" /></button>
+                <button class:filter-active={activeLockerMenu === "tags"} class="icon-button" type="button" aria-label="Filtrar por etiqueta" aria-expanded={activeLockerMenu === "tags"} onclick={() => openLockerMenu("tags")}><Icon name="tags" /></button>
                 <button class:filter-active={activeLockerMenu === "filters"} class="icon-button" type="button" aria-label="Filtros" aria-expanded={activeLockerMenu === "filters"} onclick={() => openLockerMenu("filters")}><Icon name="filters" /></button>
                 {#if activeLockerMenu}
-                  <div class="toolbar-popover" role="dialog" aria-label={activeLockerMenu === "tags" ? "Filtrar por categoria" : "Filtros de visuais"} transition:fly={{ y: 6, duration: 180, easing: cubicOut }}>
+                  <div class="toolbar-popover" role="dialog" aria-label={activeLockerMenu === "tags" ? "Filtrar por etiqueta" : "Filtros de visuais"} transition:fly={{ y: 6, duration: 180, easing: cubicOut }}>
                     {#if activeLockerMenu === "tags"}
-                      {#each lockerCategories as category}
-                        <button class:menu-option-active={lockerCategory === category.name} type="button" onclick={() => { lockerCategory = category.name; lockerFavoritesOnly = false; activeLockerMenu = null; }}>{category.name}</button>
+                      <button class:menu-option-active={!lockerTagFilter} type="button" onclick={() => { lockerTagFilter = ""; activeLockerMenu = null; }}>Todas as etiquetas</button>
+                      {#each outfitTags as tag}
+                        <button class:menu-option-active={lockerTagFilter === tag} type="button" onclick={() => { lockerTagFilter = tag; activeLockerMenu = null; }}>{tag}</button>
                       {/each}
                     {:else}
                       <button class:menu-option-active={lockerFavoritesOnly} type="button" onclick={() => { lockerFavoritesOnly = !lockerFavoritesOnly; activeLockerMenu = null; }}>Somente favoritos</button>
-                      <button type="button" onclick={() => { lockerQuery = ""; lockerFavoritesOnly = false; activeLockerMenu = null; }}>Limpar filtros</button>
+                      <button type="button" onclick={() => { lockerQuery = ""; lockerFavoritesOnly = false; lockerTagFilter = ""; activeLockerMenu = null; }}>Limpar filtros</button>
                     {/if}
                   </div>
                 {/if}
               </div>
             </div>
             <div class="outfit-grid">
-              <button class="outfit-card add-outfit" type="button" aria-label="Adicionar visual" onclick={() => lockerFileInput?.click()}><Icon name="addOutfit" /><small>Novo visual</small></button>
-              <input bind:this={lockerFileInput} class="hidden-file-input" type="file" accept="image/png,image/jpeg,image/webp" onchange={(event) => void importLockerAsset(lockerCategory === "Capas" ? "capes" : "skins", event)} />
+              <button class="outfit-card add-outfit" type="button" aria-label="Adicionar visual" onclick={() => { newOutfitName = ""; newOutfitTags = ""; newOutfitType = "classic"; lockerImportOpen = true; }}><Icon name="addOutfit" /><small>Novo visual</small></button>
               {#each filteredOutfits as outfit (outfit.name)}
-                <button class="outfit-card" class:selected={selectedOutfitName === outfit.name} type="button" aria-pressed={selectedOutfitName === outfit.name} onclick={() => selectOutfit(outfit.name)} oncontextmenu={(event) => openItemContextMenu(event, "outfit", outfit.name)}>
-                  <span class="favorite-star"><Icon name={outfit.favorite ? "favorite" : "favoriteOff"} /></span>
-                  <img class="mc-player-model outfit-character" src={`https://mc-heads.net/body/${encodeURIComponent(activeAccount?.username ?? outfit.name)}/120.png`} alt="" loading="lazy" />
-                  <strong>{outfit.name}</strong>
-                </button>
+                <article class="outfit-card outfit-entry" class:selected={selectedOutfitName === outfit.name} oncontextmenu={(event) => openItemContextMenu(event, "outfit", outfit.name)}>
+                  <button class="outfit-select" type="button" aria-pressed={selectedOutfitName === outfit.name} onclick={() => selectOutfit(outfit.name)}>
+                    <img class="mc-player-model outfit-character" src={getOutfitImage(outfit, 120)} alt="" loading="lazy" />
+                    <strong>{outfit.name}</strong>
+                    <small>{outfit.tags.join(" · ")}{outfit.tags.length ? " · " : ""}{outfit.style}</small>
+                  </button>
+                  <button class="favorite-star" type="button" aria-label={outfit.favorite ? `Desfavoritar ${outfit.name}` : `Favoritar ${outfit.name}`} aria-pressed={outfit.favorite} onclick={(event) => toggleOutfitFavorite(outfit.name, event)}><Icon name={outfit.favorite ? "favorite" : "favoriteOff"} /></button>
+                </article>
               {/each}
             </div>
             {#if filteredOutfits.length === 0}<div class="empty-space-note">Nenhum visual encontrado nesta categoria.</div>{/if}
           </section>
           <aside class="details-panel locker-details">
             <p class="eyebrow">SEU PERSONAGEM</p><h2>{selectedOutfitName}</h2>
-            <div class="avatar-stage locker-avatar-stage"><img class="mc-player-model large-character" src={`https://mc-heads.net/body/${encodeURIComponent(activeAccount?.username ?? selectedOutfitName)}/180.png`} alt="" loading="lazy" /><span class="avatar-shadow"></span></div>
+            <div class="avatar-stage locker-avatar-stage"><img class="mc-player-model large-character" src={getOutfitImage(outfits.find((outfit) => outfit.name === selectedOutfitName) ?? { name: selectedOutfitName, style: "classic", category: lockerCategory, favorite: false, tags: [] }, 180)} alt="" loading="lazy" /><span class="avatar-shadow"></span></div>
             <button class="save-button" type="button" aria-pressed={savedLookNames.includes(selectedOutfitName)} onclick={saveSelectedLook}><Icon name="save" /> {savedLookNames.includes(selectedOutfitName) ? "Salvo em Looks" : "Salvar em Looks"}</button>
             <button class="button button-applied" type="button" aria-pressed={appliedOutfitName === selectedOutfitName} onclick={applySelectedOutfit}><Icon name="applied" /> {appliedOutfitName === selectedOutfitName ? "Prévia selecionada" : "Selecionar na prévia"}</button>
           </aside>
@@ -2608,6 +3026,9 @@
                     <button class="button button-purple" type="button" onclick={() => void openProjectAction(exploreSelectedProject!, exploreCategory === "modpack" ? "create-instance" : "install")}>
                       {exploreCategory === "modpack" ? "Criar instância" : "Adicionar à instância"}
                     </button>
+                    {#if exploreCategory === "modpack"}
+                      <button class="button button-dark" type="button" onclick={() => void openProjectAction(exploreSelectedProject!, "install")}>Instalar na instância</button>
+                    {/if}
                     <button class="button button-soft" type="button" onclick={() => void openProjectOnModrinth(exploreSelectedProject!)}>Ver no Modrinth</button>
                   </div>
                 </header>
@@ -2713,6 +3134,9 @@
                             <button class="button button-purple" type="button" onclick={() => void openProjectAction(project, exploreCategory === "modpack" ? "create-instance" : "install")}>
                               {exploreCategory === "modpack" ? "Criar instância" : "Adicionar à instância"}
                             </button>
+                            {#if exploreCategory === "modpack"}
+                              <button class="button button-dark" type="button" onclick={() => void openProjectAction(project, "install")}>Instalar na instância</button>
+                            {/if}
                           </div>
                         </article>
                       {/each}
@@ -2766,6 +3190,101 @@
     </main>
   </div>
 
+  {#if instanceConfigOpen}
+    <div class="confirm-modal-backdrop" role="presentation" transition:fade={{ duration: 180, easing: cubicOut }} onclick={(event) => {
+      if (event.target === event.currentTarget) instanceConfigOpen = false;
+    }}>
+      <dialog class="confirmation-modal item-editor-modal" open aria-modal="true" aria-labelledby="instance-config-title">
+        <p class="eyebrow">CONFIGURAR INSTÂNCIA</p>
+        <h2 id="instance-config-title">{instanceConfigName}</h2>
+        <form class="item-editor-form instance-config-form" onsubmit={saveInstanceConfiguration}>
+          <label for="instance-memory">Memória máxima (GB)</label>
+          <input id="instance-memory" type="number" min="2" max="16" step="1" bind:value={instanceConfigMemory} />
+          <div class="instance-resolution-fields">
+            <label for="instance-width">Largura</label>
+            <input id="instance-width" type="number" min="320" max="7680" step="1" bind:value={instanceConfigWidth} />
+            <label for="instance-height">Altura</label>
+            <input id="instance-height" type="number" min="240" max="4320" step="1" bind:value={instanceConfigHeight} />
+          </div>
+          <div class="instance-content-folders">
+            <button class="button button-dark" type="button" onclick={() => void openInstanceContentFolder("mods")}>Abrir pasta de mods</button>
+            <button class="button button-dark" type="button" onclick={() => void openInstanceContentFolder("resourcepacks")}>Abrir resource packs</button>
+            <button class="button button-dark" type="button" onclick={() => { navigateToPage("explore"); exploreCategory = "modpack"; }}>Adicionar conteúdo do Modrinth</button>
+          </div>
+          <div class="confirmation-actions">
+            <button class="button button-dark" type="button" onclick={() => (instanceConfigOpen = false)}>Cancelar</button>
+            <button class="button button-purple" type="submit">Salvar configurações</button>
+          </div>
+        </form>
+      </dialog>
+    </div>
+  {/if}
+
+  {#if logsInstanceName}
+    <div class="confirm-modal-backdrop" role="presentation" transition:fade={{ duration: 180, easing: cubicOut }} onclick={(event) => {
+      if (event.target === event.currentTarget) logsInstanceName = "";
+    }}>
+      <dialog class="confirmation-modal logs-modal" open aria-modal="true" aria-labelledby="instance-logs-title">
+        <header class="logs-heading">
+          <div><p class="eyebrow">SAÍDA DO PROCESSO</p><h2 id="instance-logs-title">Logs · {logsInstanceName}</h2></div>
+          <button class="modal-close" type="button" aria-label="Fechar logs" onclick={() => (logsInstanceName = "")}><Icon name="close" /></button>
+        </header>
+        <pre class="instance-log-output" aria-live="polite">{runtimeByInstance[logsInstanceName]?.logs.join("\n") || "Nenhum log disponível. Inicie o jogo para acompanhar a saída."}</pre>
+        <div class="confirmation-actions"><button class="button button-dark" type="button" onclick={() => void openInstanceLogs(logsInstanceName)}>Atualizar</button><button class="button button-purple" type="button" onclick={() => (logsInstanceName = "")}>Fechar</button></div>
+      </dialog>
+    </div>
+  {/if}
+
+  {#if addServerOpen}
+    <div class="confirm-modal-backdrop" role="presentation" transition:fade={{ duration: 180, easing: cubicOut }} onclick={(event) => {
+      if (event.target === event.currentTarget) addServerOpen = false;
+    }}>
+      <dialog class="confirmation-modal item-editor-modal" open aria-modal="true" aria-labelledby="add-server-title">
+        <p class="eyebrow">SERVIDOR MULTIJOGADOR</p>
+        <h2 id="add-server-title">Adicionar servidor</h2>
+        <form class="item-editor-form" onsubmit={saveServer}>
+          <label for="server-name">Nome</label>
+          <input id="server-name" type="text" maxlength="40" bind:value={newServerName} />
+          <label for="server-address">Endereço (domínio ou IP)</label>
+          <input id="server-address" type="text" maxlength="253" bind:value={newServerAddress} placeholder="play.exemplo.net" />
+          <label for="server-instance">Iniciar com a instância</label>
+          <select id="server-instance" bind:value={newServerInstance}>
+            {#each instances as instance}<option value={instance.name}>{instance.name}</option>{/each}
+          </select>
+          <div class="confirmation-actions">
+            <button class="button button-dark" type="button" onclick={() => (addServerOpen = false)}>Cancelar</button>
+            <button class="button button-purple" type="submit">Salvar servidor</button>
+          </div>
+        </form>
+      </dialog>
+    </div>
+  {/if}
+
+  {#if lockerImportOpen}
+    <div class="confirm-modal-backdrop" role="presentation" transition:fade={{ duration: 180, easing: cubicOut }} onclick={(event) => {
+      if (event.target === event.currentTarget) lockerImportOpen = false;
+    }}>
+      <dialog class="confirmation-modal item-editor-modal" open aria-modal="true" aria-labelledby="locker-import-title">
+        <p class="eyebrow">NOVO VISUAL</p>
+        <h2 id="locker-import-title">Adicionar ao Locker</h2>
+        <div class="item-editor-form">
+          <label for="outfit-name">Nome</label>
+          <input id="outfit-name" type="text" maxlength="40" bind:value={newOutfitName} />
+          <label for="outfit-tags">Etiquetas (separadas por vírgula)</label>
+          <input id="outfit-tags" type="text" maxlength="120" bind:value={newOutfitTags} placeholder="PvP, casual..." />
+          <label for="outfit-type">Modelo da skin</label>
+          <select id="outfit-type" bind:value={newOutfitType}>
+            <option value="classic">Classic</option>
+            <option value="slim">Slim</option>
+          </select>
+          <label class="button button-purple outfit-file-picker" for="outfit-file">Selecionar imagem e salvar</label>
+          <input bind:this={lockerFileInput} id="outfit-file" class="hidden-file-input" type="file" accept="image/png,image/jpeg,image/webp" onchange={(event) => void importLockerAsset(lockerCategory === "Capas" ? "capes" : "skins", event)} />
+          <div class="confirmation-actions"><button class="button button-dark" type="button" onclick={() => (lockerImportOpen = false)}>Cancelar</button></div>
+        </div>
+      </dialog>
+    </div>
+  {/if}
+
   {#if instanceCreatorOpen}
     <div class="confirm-modal-backdrop" role="presentation" transition:fade={{ duration: 180, easing: cubicOut }} onclick={(event) => {
       if (event.target === event.currentTarget) instanceCreatorOpen = false;
@@ -2811,7 +3330,7 @@
         <form class="item-editor-form" onsubmit={createInstanceGroup}>
           <label for="group-name">Nome do grupo</label>
           <input id="group-name" type="text" maxlength="40" bind:value={newGroupName} autocomplete="off" />
-          <p class="confirmation-copy">{instances.length} instâncias serão incluídas.</p>
+          <p class="confirmation-copy">{groupSelectedNames.length} instâncias selecionadas serão incluídas.</p>
           <div class="confirmation-actions">
             <button class="button button-dark" type="button" onclick={() => (groupCreatorOpen = false)}>Cancelar</button>
             <button class="button button-purple" type="submit">Criar grupo</button>

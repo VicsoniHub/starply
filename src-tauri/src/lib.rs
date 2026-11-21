@@ -1,6 +1,8 @@
 mod accounts;
+mod instances;
 mod launch;
 mod modrinth;
+mod paths;
 
 use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
 use std::sync::{
@@ -112,6 +114,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(CloseToTray(AtomicBool::new(false)))
         .manage(DiscordPresence(Mutex::new(None)))
+        .manage(launch::GameSupervisor::default())
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "Abrir Starply", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Sair do Starply", true, None::<&str>)?;
@@ -161,8 +164,13 @@ pub fn run() {
             accounts::set_active_account,
             accounts::remove_account,
             accounts::save_locker_asset,
+            instances::load_instances,
+            instances::save_instances,
             modrinth::install_modrinth_project,
             launch::launch_minecraft,
+            launch::get_minecraft_runtime,
+            launch::stop_minecraft,
+            launch::open_instance_folder,
             set_close_to_tray,
             set_discord_presence
         ])

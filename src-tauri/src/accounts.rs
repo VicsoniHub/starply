@@ -1,7 +1,7 @@
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::ErrorKind, path::PathBuf};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,12 +18,7 @@ pub struct AccountStore {
 }
 
 fn accounts_path(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .app_data_dir()
-        .map(|directory| directory.join("accounts.json"))
-        .map_err(|error| {
-            format!("Não foi possível acessar a pasta de dados do aplicativo: {error}")
-        })
+    crate::paths::data_root(app).map(|directory| directory.join("accounts.json"))
 }
 
 fn read_accounts(app: &AppHandle) -> Result<AccountStore, String> {
@@ -167,10 +162,7 @@ pub fn save_locker_asset(
         .ok_or_else(|| "Nome de arquivo inválido.".to_string())?
         .to_string_lossy()
         .to_string();
-    let root = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("Não foi possível acessar os dados locais: {error}"))?;
+    let root = crate::paths::data_root(&app)?;
     let directory = root.join("locker").join(kind_directory).join(safe_name);
     fs::create_dir_all(&directory)
         .map_err(|error| format!("Não foi possível criar o visual local: {error}"))?;
