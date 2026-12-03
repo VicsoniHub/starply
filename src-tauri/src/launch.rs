@@ -9,7 +9,7 @@ use std::{
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, State};
 use zip::ZipArchive;
@@ -66,19 +66,56 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-fn find_java() -> Result<PathBuf, String> {
-    if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        let bin = PathBuf::from(java_home).join("bin");
-        let candidates = if cfg!(windows) {
-            vec![bin.join("java.exe"), bin.join("javaw.exe")]
-        } else {
-            vec![bin.join("java")]
-        };
-        for candidate in candidates {
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn java_major_from_output(output: &str) -> Option<u64> {
+    let version = output
+        .lines()
+        .find(|line| line.to_ascii_lowercase().contains("version"))?
+        .split('"')
+        .nth(1)?;
+    let mut parts = version.split('.');
+    let first = parts.next()?.parse::<u64>().ok()?;
+    if first == 1 {
+        parts.next()?.parse().ok()
+    } else {
+        Some(first)
+    }
+}
+
+fn java_major(java: &Path) -> Option<u64> {
+    let mut command = Command::new(java);
+    command
+        .arg("-version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command.output().ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    java_major_from_output(&text)
+}
+
+fn add_java_candidates(directory: &Path, candidates: &mut Vec<PathBuf>) {
+    for executable in ["java.exe", "javaw.exe"] {
+        let candidate = directory.join("bin").join(executable);
+        if candidate.is_file() {
+            candidates.push(candidate);
         }
+    }
+}
+
+fn find_java(required_major: u64) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(java_home) = std::env::var("JAVA_HOME") {
+        add_java_candidates(Path::new(&java_home), &mut candidates);
     }
 
     let executables = if cfg!(windows) {
@@ -88,29 +125,166 @@ fn find_java() -> Result<PathBuf, String> {
     };
     for executable in executables {
         if let Some(java) = find_on_path(executable) {
-            return Ok(java);
+            candidates.push(java);
         }
     }
 
     #[cfg(windows)]
-    let candidates = [
-        r"C:\Program Files\Java\jdk-21\bin\java.exe",
-        r"C:\Program Files\Eclipse Adoptium\jdk-21-hotspot\bin\java.exe",
-        r"C:\Program Files\Microsoft\jdk-21.0.6.0-hotspot\bin\java.exe",
-        r"C:\Program Files\Java\jre-21\bin\java.exe",
-        r"C:\Program Files\Java\jdk-21\bin\javaw.exe",
-        r"C:\Program Files\Eclipse Adoptium\jdk-21-hotspot\bin\javaw.exe",
-        r"C:\Program Files\Microsoft\jdk-21.0.6.0-hotspot\bin\javaw.exe",
-        r"C:\Program Files\Java\jre-21\bin\javaw.exe",
-    ];
-    #[cfg(windows)]
-    for candidate in candidates {
-        if Path::new(candidate).is_file() {
-            return Ok(PathBuf::from(candidate));
+    for root in [
+        r"C:\Program Files\Java",
+        r"C:\Program Files\Eclipse Adoptium",
+        r"C:\Program Files\Microsoft",
+    ] {
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                add_java_candidates(&entry.path(), &mut candidates);
+            }
         }
     }
 
-    Err("O Java 21 não foi encontrado. Instale o Java 21 para executar o Minecraft.".to_string())
+    candidates.dedup();
+    candidates
+        .into_iter()
+        .find(|candidate| java_major(candidate) == Some(required_major))
+}
+
+fn required_java_major(version_json: &Value, minecraft_version: &str) -> u64 {
+    if let Some(major) = version_json
+        .get("javaVersion")
+        .and_then(|value| value.get("majorVersion"))
+        .and_then(Value::as_u64)
+    {
+        return major;
+    }
+
+    let mut parts = minecraft_version
+        .split('.')
+        .filter_map(|part| part.parse::<u64>().ok());
+    let major = parts.next().unwrap_or(1);
+    let minor = parts.next().unwrap_or(21);
+    if major != 1 || minor >= 21 {
+        21
+    } else if minor >= 18 {
+        17
+    } else if minor == 17 {
+        16
+    } else {
+        8
+    }
+}
+
+fn find_runtime_java(directory: &Path) -> Option<PathBuf> {
+    let direct = directory.join("bin").join("java.exe");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path().join("bin").join("java.exe"))
+        .find(|candidate| candidate.is_file())
+}
+
+async fn ensure_java(
+    client: &Client,
+    required_major: u64,
+    data_root: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(java) = find_java(required_major) {
+        return Ok(java);
+    }
+
+    let runtime_dir = data_root
+        .join("runtimes")
+        .join(format!("java-{required_major}"));
+    if runtime_dir.exists() {
+        let java = find_runtime_java(&runtime_dir)
+            .filter(|candidate| java_major(candidate) == Some(required_major))
+            .ok_or_else(|| {
+                format!(
+                    "O runtime Java {required_major} existente está incompleto em {}.",
+                    runtime_dir.display()
+                )
+            })?;
+        return Ok(java);
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("Não foi possível preparar o runtime Java: {error}"))?
+        .as_nanos();
+    let staging = data_root.join("runtimes").join(format!(
+        ".java-{required_major}-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&staging)
+        .map_err(|error| format!("Não foi possível criar o runtime Java: {error}"))?;
+
+    let result = async {
+        let url = format!(
+            "https://api.adoptium.net/v3/binary/latest/{required_major}/ga/windows/x64/jre/hotspot/normal/eclipse"
+        );
+        let bytes = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|error| format!("Não foi possível baixar o Java {required_major}: {error}"))?
+            .error_for_status()
+            .map_err(|error| format!("O servidor recusou o Java {required_major}: {error}"))?
+            .bytes()
+            .await
+            .map_err(|error| format!("Não foi possível ler o Java {required_major}: {error}"))?;
+        let mut archive = ZipArchive::new(Cursor::new(bytes))
+            .map_err(|error| format!("O arquivo do Java {required_major} é inválido: {error}"))?;
+        let mut extracted_bytes = 0_u64;
+        for index in 0..archive.len() {
+            let mut entry = archive
+                .by_index(index)
+                .map_err(|error| format!("Não foi possível ler o arquivo do Java: {error}"))?;
+            extracted_bytes = extracted_bytes.saturating_add(entry.size());
+            if extracted_bytes > 1024 * 1024 * 1024 {
+                return Err("O runtime Java excede o limite de extração de 1 GB.".to_string());
+            }
+            let Some(relative_path) = entry.enclosed_name() else {
+                return Err("O arquivo do runtime Java contém um caminho inválido.".to_string());
+            };
+            let output_path = staging.join(relative_path);
+            if entry.is_dir() {
+                fs::create_dir_all(&output_path).map_err(|error| {
+                    format!("Não foi possível criar {}: {error}", output_path.display())
+                })?;
+            } else {
+                if let Some(parent) = output_path.parent() {
+                    fs::create_dir_all(parent).map_err(|error| {
+                        format!("Não foi possível criar {}: {error}", parent.display())
+                    })?;
+                }
+                let mut output = File::create(&output_path).map_err(|error| {
+                    format!("Não foi possível criar {}: {error}", output_path.display())
+                })?;
+                std::io::copy(&mut entry, &mut output).map_err(|error| {
+                    format!("Não foi possível extrair {}: {error}", output_path.display())
+                })?;
+            }
+        }
+
+        if find_runtime_java(&staging).is_none() {
+            return Err(format!("O arquivo baixado não contém o Java {required_major}."));
+        }
+        fs::rename(&staging, &runtime_dir)
+            .map_err(|error| format!("Não foi possível instalar o Java {required_major}: {error}"))?;
+        find_runtime_java(&runtime_dir)
+            .filter(|candidate| java_major(candidate) == Some(required_major))
+            .ok_or_else(|| format!("O Java {required_major} instalado não pôde ser verificado."))
+    }
+    .await;
+
+    if result.is_err() {
+        if let Err(error) = fs::remove_dir_all(&staging) {
+            eprintln!("Não foi possível limpar o runtime Java temporário: {error}");
+        }
+    }
+    result
 }
 
 async fn download_file(client: &Client, url: &str, destination: &Path) -> Result<(), String> {
@@ -610,8 +784,7 @@ pub async fn launch_minecraft(
     minecraft_version: String,
     loader: String,
     storage_mode: String,
-    username: String,
-    uuid: String,
+    account_uuid: String,
     memory_gb: u32,
     server_address: Option<String>,
     window_width: Option<u32>,
@@ -620,11 +793,11 @@ pub async fn launch_minecraft(
     if minecraft_version.trim().is_empty() {
         return Err("Selecione uma versão do Minecraft.".to_string());
     }
-    if username.trim().is_empty() {
-        return Err("Adicione uma conta antes de iniciar o Minecraft.".to_string());
-    }
+    let launch_account =
+        crate::accounts::prepare_minecraft_launch_account(&app, &account_uuid).await?;
+    let username = launch_account.username.clone();
+    let uuid = launch_account.uuid.clone();
 
-    let java = find_java()?;
     let data_root = crate::paths::data_root(&app)?;
     let instance_safe = crate::paths::instance_component(&instance_name)?;
     if let Some(game) = supervisor
@@ -678,6 +851,8 @@ pub async fn launch_minecraft(
         .json()
         .await
         .map_err(|error| format!("Não foi possível interpretar o perfil da versão: {error}"))?;
+    let java_version = required_java_major(&version_json, &minecraft_version);
+    let java = ensure_java(&client, java_version, &data_root).await?;
 
     if loader.eq_ignore_ascii_case("fabric") {
         let profile_url =
@@ -843,12 +1018,12 @@ pub async fn launch_minecraft(
     );
     replacements.insert("assets_index_name", asset_index_id);
     replacements.insert("auth_uuid", uuid.clone());
-    replacements.insert("auth_access_token", "0".to_string());
-    replacements.insert("user_type", "legacy".to_string());
+    replacements.insert("auth_access_token", launch_account.access_token.clone());
+    replacements.insert("user_type", launch_account.user_type.clone());
     replacements.insert("version_type", "release".to_string());
-    replacements.insert("user_properties", "{}".to_string());
-    replacements.insert("clientid", "0".to_string());
-    replacements.insert("auth_xuid", "0".to_string());
+    replacements.insert("user_properties", launch_account.user_properties.clone());
+    replacements.insert("clientid", launch_account.client_id.clone());
+    replacements.insert("auth_xuid", launch_account.xuid.clone());
     replacements.insert("natives_directory", natives_dir.display().to_string());
     replacements.insert(
         "classpath",
@@ -917,9 +1092,9 @@ pub async fn launch_minecraft(
             "--uuid".to_string(),
             uuid,
             "--accessToken".to_string(),
-            "0".to_string(),
+            launch_account.access_token.clone(),
             "--userType".to_string(),
-            "legacy".to_string(),
+            launch_account.user_type.clone(),
         ];
     }
     if custom_resolution && !game_args.iter().any(|argument| argument == "--width") {
@@ -988,6 +1163,11 @@ pub async fn launch_minecraft(
     );
 
     let mut command = Command::new(java);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
         .args(arguments)
         .current_dir(&game_dir)
@@ -1152,8 +1332,8 @@ pub fn open_instance_folder(
 #[cfg(test)]
 mod tests {
     use super::{
-        library_artifact, merge_fabric_profile, read_output_lines, redacted_command_line,
-        InstanceRuntime,
+        java_major_from_output, library_artifact, merge_fabric_profile, read_output_lines,
+        redacted_command_line, required_java_major, InstanceRuntime,
     };
     use serde_json::json;
     use std::{
@@ -1176,6 +1356,23 @@ mod tests {
                 "antes\u{fffd}depois".to_string(),
                 "linha seguinte".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn java_requirement_uses_the_mojang_profile_and_parses_legacy_versions() {
+        assert_eq!(
+            required_java_major(&json!({"javaVersion": {"majorVersion": 17}}), "1.21.1"),
+            17
+        );
+        assert_eq!(required_java_major(&json!({}), "1.16.5"), 8);
+        assert_eq!(
+            java_major_from_output("openjdk version \"1.8.0_402\""),
+            Some(8)
+        );
+        assert_eq!(
+            java_major_from_output("openjdk version \"21.0.6\""),
+            Some(21)
         );
     }
 

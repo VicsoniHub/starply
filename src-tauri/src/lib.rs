@@ -3,6 +3,7 @@ mod instances;
 mod launch;
 mod modrinth;
 mod paths;
+mod resources;
 
 use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
 use std::sync::{
@@ -115,6 +116,7 @@ pub fn run() {
         .manage(CloseToTray(AtomicBool::new(false)))
         .manage(DiscordPresence(Mutex::new(None)))
         .manage(launch::GameSupervisor::default())
+        .manage(accounts::MicrosoftLoginState::default())
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "Abrir Starply", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Sair do Starply", true, None::<&str>)?;
@@ -161,12 +163,16 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             accounts::load_accounts,
             accounts::add_offline_account,
+            accounts::start_microsoft_login,
+            accounts::poll_microsoft_login,
+            accounts::cancel_microsoft_login,
             accounts::set_active_account,
             accounts::remove_account,
             accounts::save_locker_asset,
             instances::load_instances,
             instances::save_instances,
             modrinth::install_modrinth_project,
+            resources::get_resource_usage,
             launch::launch_minecraft,
             launch::get_minecraft_runtime,
             launch::stop_minecraft,
