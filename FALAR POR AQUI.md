@@ -1,7 +1,7 @@
 ## Rodar e gerar o launcher
 
 `npm install`	Baixa as peças da interface (node_modules). Rode na primeira vez e quando o package.json mudar.
-`npm run tauri de`	Abre o launcher em modo de desenvolvimento. As mudanças visuais aparecem sozinhas.
+`npm run tauri devn`	Abre o launcher em modo de desenvolvimento. As mudanças visuais aparecem sozinhas.
 `npm run tauri build`	Gera o instalador final em src-tauri\target\release\bundle\.
 `npm run tauri icon app-icon.png`	Gera todos os formatos de ícone a partir de uma imagem PNG quadrada.
 `Ctrl+C`	Para o que estiver rodando no terminal. Use sempre antes de fechar o launcher no modo dev.
@@ -61,7 +61,7 @@ Limpar e recomeçar (quando algo estranho acontece)
 Apagar node_modules e rodar npm install	Reinstala as peças da interface do zero.
 
 ## As regras de ouro
-`git statu`s antes de commitar: confira que node_modules e src-tauri/target não aparecem.
+`git status` antes de commitar: confira que node_modules e src-tauri/target não aparecem.
 Commit a cada etapa que funcionar, para sempre ter um ponto de retorno.
 `Ctrl+C` antes de fechar o launcher no modo dev.
 Mudou algo no Rust ou nas configurações (tauri.conf.json, capabilities)? Reinicie o npm run tauri dev.

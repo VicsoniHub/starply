@@ -3197,7 +3197,6 @@
       if (event.target === event.currentTarget) externalLinkDialogOpen = false;
     }}>
       <dialog class="confirmation-modal external-link-modal" open aria-modal="true" aria-labelledby="external-link-title">
-        <p class="eyebrow">LINK EXTERNO</p>
         <h2 id="external-link-title">Deseja continuar?</h2>
         <p class="confirmation-copy">Este link será aberto no navegador padrão do seu computador.</p>
         <div class="external-link-preview">{externalLinkUrl}</div>
